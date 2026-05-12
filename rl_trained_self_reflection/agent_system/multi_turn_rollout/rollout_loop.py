@@ -94,9 +94,11 @@ class TrajectoryCollector:
         apply_chat_template_kwargs = self.config.data.get("apply_chat_template_kwargs", {})
         
         obs_texts = obs.get('text', None)
+        no_memory_obs_texts = obs.get('no_memory_text', None)
         obs_images = obs.get('image', None)
         obs_anchors = obs.get('anchor', None)
         obs_text = obs_texts[item] if obs_texts is not None else None
+        no_memory_obs_text = no_memory_obs_texts[item] if no_memory_obs_texts is not None else None
         obs_image = obs_images[item] if obs_images is not None else None
         obs_anchor = obs_anchors[item] if obs_anchors is not None else None
         is_multi_modal = obs_image is not None
@@ -198,6 +200,34 @@ class TrajectoryCollector:
 
         if self.config.data.get('return_raw_chat', False):
             row_dict['raw_prompt'] = chat.tolist()
+
+        if no_memory_obs_text is not None and not is_multi_modal:
+            no_memory_chat = np.array([{
+                "content": no_memory_obs_text,
+                "role": "user",
+            }])
+            no_memory_prompt_with_chat_template = self.tokenizer.apply_chat_template(
+                no_memory_chat,
+                add_generation_prompt=True,
+                tokenize=False,
+                **apply_chat_template_kwargs
+            )
+            no_memory_input_ids, no_memory_attention_mask = verl_F.tokenize_and_postprocess_data(
+                prompt=no_memory_prompt_with_chat_template,
+                tokenizer=self.tokenizer,
+                max_length=self.config.data.max_prompt_length,
+                pad_token_id=self.tokenizer.pad_token_id,
+                left_pad=True,
+                truncation=self.config.data.truncation,
+            )
+            no_memory_position_ids = compute_position_id_with_mask(no_memory_attention_mask)
+            row_dict.update({
+                'pemi_no_memory_prompt_ids': no_memory_input_ids[0],
+                'pemi_no_memory_attention_mask': no_memory_attention_mask[0],
+                'pemi_no_memory_position_ids': no_memory_position_ids[0],
+            })
+            if self.config.data.get('return_raw_chat', False):
+                row_dict['pemi_no_memory_raw_prompt'] = no_memory_chat.tolist()
         
         return row_dict
 

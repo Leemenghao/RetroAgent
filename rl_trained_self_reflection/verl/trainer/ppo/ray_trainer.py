@@ -20,6 +20,7 @@ This trainer supports model-agonistic model initialization with huggingface
 
 import json
 import os
+import shutil
 import uuid
 from collections import defaultdict
 from contextlib import contextmanager
@@ -1025,6 +1026,72 @@ class RayPPOTrainer:
         with open(local_latest_checkpointed_iteration, "w") as f:
             f.write(str(self.global_steps))
 
+        self._save_auxiliary_checkpoint_state(local_global_step_folder)
+        self._prune_global_step_checkpoints()
+
+    def _get_env_with_method(self, method_name: str):
+        env = getattr(self, "envs", None)
+        if env is None:
+            return None
+        if hasattr(env, method_name):
+            return env
+        nested_env = getattr(env, "env", None)
+        if nested_env is not None and hasattr(nested_env, method_name):
+            return nested_env
+        return None
+
+    def _save_auxiliary_checkpoint_state(self, local_global_step_folder: str):
+        os.makedirs(local_global_step_folder, exist_ok=True)
+
+        memory_env = self._get_env_with_method("get_memory_snapshot")
+        if memory_env is not None:
+            memory_snapshot = memory_env.get_memory_snapshot()
+            memory_entries = memory_snapshot.get("entries", [])
+            memory_path = os.path.join(local_global_step_folder, "reflection_memory.json")
+            with open(memory_path, "w", encoding="utf-8") as f:
+                json.dump(memory_entries, f, ensure_ascii=False, indent=2)
+
+            memory_metadata = {k: v for k, v in memory_snapshot.items() if k != "entries"}
+            memory_metadata["global_step"] = self.global_steps
+            metadata_path = os.path.join(local_global_step_folder, "reflection_memory_metadata.json")
+            with open(metadata_path, "w", encoding="utf-8") as f:
+                json.dump(memory_metadata, f, ensure_ascii=False, indent=2)
+
+        retrieval_env = self._get_env_with_method("get_retrieval_stats_snapshot")
+        if retrieval_env is not None:
+            retrieval_stats = retrieval_env.get_retrieval_stats_snapshot()
+            retrieval_stats["global_step"] = self.global_steps
+            stats_path = os.path.join(local_global_step_folder, "retrieval_stats.json")
+            with open(stats_path, "w", encoding="utf-8") as f:
+                json.dump(retrieval_stats, f, ensure_ascii=False, indent=2)
+
+    def _prune_global_step_checkpoints(self):
+        max_to_keep = self.config.trainer.get("max_global_ckpt_to_keep", None)
+        if max_to_keep is None:
+            return
+        max_to_keep = int(max_to_keep)
+        if max_to_keep <= 0:
+            return
+
+        checkpoint_root = self.config.trainer.default_local_dir
+        if not os.path.isdir(checkpoint_root):
+            return
+
+        step_dirs = []
+        for name in os.listdir(checkpoint_root):
+            if not name.startswith("global_step_"):
+                continue
+            step_str = name[len("global_step_"):]
+            if not step_str.isdigit():
+                continue
+            step_dirs.append((int(step_str), os.path.join(checkpoint_root, name)))
+
+        step_dirs.sort(key=lambda item: item[0])
+        stale_dirs = step_dirs[:-max_to_keep]
+        for _, path in stale_dirs:
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+
     def _load_checkpoint(self):
         if self.config.trainer.resume_mode == "disable":
             return 0
@@ -1088,6 +1155,212 @@ class RayPPOTrainer:
         batch.reorder(global_idx)
         global_balance_stats = log_seqlen_unbalance(seqlen_list=global_seqlen_lst, partitions=global_partition_lst, prefix=logging_prefix)
         metrics.update(global_balance_stats)
+
+    def _build_pemi_no_memory_batch(self, batch: DataProto) -> Optional[DataProto]:
+        required_keys = [
+            "pemi_no_memory_prompt_ids",
+            "pemi_no_memory_attention_mask",
+            "pemi_no_memory_position_ids",
+            "responses",
+            "response_mask",
+        ]
+        if any(key not in batch.batch.keys() for key in required_keys):
+            return None
+
+        prompts = batch.batch["pemi_no_memory_prompt_ids"]
+        prompt_attention_mask = batch.batch["pemi_no_memory_attention_mask"]
+        prompt_position_ids = batch.batch["pemi_no_memory_position_ids"]
+        responses = batch.batch["responses"]
+        response_mask = batch.batch["response_mask"].to(dtype=prompt_attention_mask.dtype)
+
+        response_length = responses.size(-1)
+        response_position_offsets = torch.arange(
+            1,
+            response_length + 1,
+            device=prompt_position_ids.device,
+            dtype=prompt_position_ids.dtype,
+        ).unsqueeze(0).expand(responses.size(0), -1)
+        response_position_ids = prompt_position_ids[:, -1:] + response_position_offsets
+
+        pemi_batch = DataProto.from_dict(
+            tensors={
+                "input_ids": torch.cat([prompts, responses], dim=-1),
+                "attention_mask": torch.cat([prompt_attention_mask, response_mask], dim=-1),
+                "position_ids": torch.cat([prompt_position_ids, response_position_ids], dim=-1),
+                "responses": responses,
+            },
+            meta_info=dict(batch.meta_info),
+        )
+        return pemi_batch
+
+    @staticmethod
+    def _masked_mean_or_zero(values: torch.Tensor, mask: torch.Tensor) -> float:
+        selected = values[mask]
+        if selected.numel() == 0:
+            return 0.0
+        return float(selected.float().mean().item())
+
+    @staticmethod
+    def _masked_count(mask: torch.Tensor) -> int:
+        return int(mask.sum().item())
+
+    @staticmethod
+    def _safe_quantile(values: torch.Tensor, q: float) -> float:
+        if values.numel() == 0:
+            return 0.0
+        return float(torch.quantile(values.float(), q).item())
+
+    @staticmethod
+    def _as_float_list(values):
+        if values is None:
+            return []
+        if isinstance(values, (int, float)):
+            return [float(values)]
+        return [float(value) for value in values]
+
+    @staticmethod
+    def _as_str_list(values):
+        if values is None:
+            return []
+        if isinstance(values, str):
+            return [values]
+        return [str(value) for value in values]
+
+    @staticmethod
+    def _reflection_type_ratios(reflection_types, mask: torch.Tensor, prefix: str) -> Dict[str, float]:
+        if reflection_types is None:
+            return {}
+
+        mask_np = mask.detach().cpu().numpy().astype(bool)
+        counts = defaultdict(int)
+        total = 0
+        for selected, item_types in zip(mask_np, reflection_types):
+            if not selected:
+                continue
+            total += 1
+            if isinstance(item_types, str):
+                item_types = [item_types]
+            if item_types is None or len(item_types) == 0:
+                counts["none"] += 1
+                continue
+            for item_type in item_types:
+                counts[str(item_type)] += 1
+
+        if total == 0:
+            return {
+                f"{prefix}/type_success_ratio": 0.0,
+                f"{prefix}/type_failure_ratio": 0.0,
+                f"{prefix}/type_none_ratio": 0.0,
+                f"{prefix}/type_unknown_ratio": 0.0,
+            }
+        return {
+            f"{prefix}/type_success_ratio": counts["success"] / total,
+            f"{prefix}/type_failure_ratio": counts["failure"] / total,
+            f"{prefix}/type_none_ratio": counts["none"] / total,
+            f"{prefix}/type_unknown_ratio": counts["unknown"] / total,
+        }
+
+    def _compute_pemi_stats(self, batch: DataProto, prefix: str, timing_raw: Dict) -> Dict[str, float]:
+        stats_cfg = self.config.algorithm.get("pemi_stats", {})
+        if not stats_cfg or not stats_cfg.get("enable", False):
+            return {}
+        if prefix != stats_cfg.get("prefix", "play"):
+            return {}
+
+        metrics = {}
+        pemi_batch = self._build_pemi_no_memory_batch(batch)
+        if pemi_batch is None:
+            metrics[f"{prefix}/pemi_stats/enabled"] = 1.0
+            metrics[f"{prefix}/pemi_stats/missing_no_memory_prompt"] = 1.0
+            return metrics
+
+        with _timer(f"{prefix}/pemi_no_memory_log_prob", timing_raw):
+            no_memory_log_prob = self.actor_rollout_wg.compute_log_prob(pemi_batch)
+
+        no_memory_old_log_probs = no_memory_log_prob.batch["old_log_probs"]
+        response_mask = batch.batch["response_mask"].bool()
+        token_count = response_mask.sum(dim=-1).clamp(min=1)
+        prediction_error = -(no_memory_old_log_probs * response_mask).sum(dim=-1) / token_count
+
+        advantages = batch.batch["advantages"]
+        if advantages.dim() > 1:
+            step_advantages = (advantages * response_mask).sum(dim=-1) / token_count
+        else:
+            step_advantages = advantages
+
+        batch_size = prediction_error.shape[0]
+        retrieval_groups = batch.non_tensor_batch.get("retrieval_group", None)
+        if retrieval_groups is None:
+            retrieval_groups = np.array(["unknown"] * batch_size, dtype=object)
+        candidate_groups = set(self._as_str_list(stats_cfg.get("candidate_retrieval_groups", ["experiment"])))
+        retrieval_group_mask_np = np.array([str(group) in candidate_groups for group in retrieval_groups], dtype=bool)
+        candidate_mask = torch.from_numpy(retrieval_group_mask_np).to(device=prediction_error.device)
+        positive_mask = candidate_mask & (step_advantages > 0)
+
+        candidate_count = self._masked_count(candidate_mask)
+        positive_count = self._masked_count(positive_mask)
+        batch_count = max(batch_size, 1)
+
+        metrics.update({
+            f"{prefix}/pemi_stats/enabled": 1.0,
+            f"{prefix}/pemi_stats/candidate_count": float(candidate_count),
+            f"{prefix}/pemi_stats/candidate_ratio": candidate_count / batch_count,
+            f"{prefix}/pemi_stats/positive_adv_count": float(positive_count),
+            f"{prefix}/pemi_stats/positive_adv_ratio": positive_count / max(candidate_count, 1),
+            f"{prefix}/pemi_stats/positive_adv_batch_ratio": positive_count / batch_count,
+            f"{prefix}/pemi_stats/positive_adv_mean": self._masked_mean_or_zero(step_advantages, positive_mask),
+            f"{prefix}/pemi_stats/response_length_mean": self._masked_mean_or_zero(token_count.float(), candidate_mask),
+            f"{prefix}/pemi_stats/e_t_mean": self._masked_mean_or_zero(prediction_error, candidate_mask),
+            f"{prefix}/pemi_stats/e_t_std": float(prediction_error[candidate_mask].float().std(unbiased=False).item()) if candidate_count > 0 else 0.0,
+            f"{prefix}/pemi_stats/e_t_min": float(prediction_error[candidate_mask].float().min().item()) if candidate_count > 0 else 0.0,
+            f"{prefix}/pemi_stats/e_t_max": float(prediction_error[candidate_mask].float().max().item()) if candidate_count > 0 else 0.0,
+        })
+
+        candidate_errors = prediction_error[candidate_mask]
+        for q in [0.5, 0.6, 0.7, 0.8, 0.9]:
+            metrics[f"{prefix}/pemi_stats/e_t_p{int(q * 100)}"] = self._safe_quantile(candidate_errors, q)
+
+        unique_groups, group_counts = np.unique(np.array([str(group) for group in retrieval_groups]), return_counts=True)
+        for group, count in zip(unique_groups, group_counts):
+            metrics[f"{prefix}/pemi_stats/group_{group}_ratio"] = float(count) / batch_count
+
+        reflection_types = batch.non_tensor_batch.get("reflection_types", None)
+        metrics.update(self._reflection_type_ratios(reflection_types, candidate_mask, f"{prefix}/pemi_stats/candidate"))
+
+        deltas = self._as_float_list(stats_cfg.get("deltas", []))
+        for delta in deltas:
+            selected_mask = positive_mask & (prediction_error > delta)
+            selected_count = self._masked_count(selected_mask)
+            key = str(delta).replace(".", "p")
+            metrics.update({
+                f"{prefix}/pemi_stats/delta_{key}/selected_count": float(selected_count),
+                f"{prefix}/pemi_stats/delta_{key}/selected_ratio": selected_count / max(candidate_count, 1),
+                f"{prefix}/pemi_stats/delta_{key}/selected_positive_ratio": selected_count / max(positive_count, 1),
+                f"{prefix}/pemi_stats/delta_{key}/selected_adv_mean": self._masked_mean_or_zero(step_advantages, selected_mask),
+                f"{prefix}/pemi_stats/delta_{key}/selected_response_length_mean": self._masked_mean_or_zero(token_count.float(), selected_mask),
+                f"{prefix}/pemi_stats/delta_{key}/selected_e_t_mean": self._masked_mean_or_zero(prediction_error, selected_mask),
+            })
+            metrics.update(self._reflection_type_ratios(reflection_types, selected_mask, f"{prefix}/pemi_stats/delta_{key}/selected"))
+
+        sweep_quantiles = self._as_float_list(stats_cfg.get("sweep_quantiles", [0.5, 0.6, 0.7, 0.8, 0.9]))
+        positive_errors = prediction_error[positive_mask]
+        for q in sweep_quantiles:
+            threshold = self._safe_quantile(positive_errors, q)
+            selected_mask = positive_mask & (prediction_error >= threshold)
+            selected_count = self._masked_count(selected_mask)
+            q_key = f"q{int(q * 100)}"
+            metrics.update({
+                f"{prefix}/pemi_stats/{q_key}/threshold": threshold,
+                f"{prefix}/pemi_stats/{q_key}/selected_count": float(selected_count),
+                f"{prefix}/pemi_stats/{q_key}/selected_ratio": selected_count / max(candidate_count, 1),
+                f"{prefix}/pemi_stats/{q_key}/selected_positive_ratio": selected_count / max(positive_count, 1),
+                f"{prefix}/pemi_stats/{q_key}/selected_adv_mean": self._masked_mean_or_zero(step_advantages, selected_mask),
+                f"{prefix}/pemi_stats/{q_key}/selected_response_length_mean": self._masked_mean_or_zero(token_count.float(), selected_mask),
+                f"{prefix}/pemi_stats/{q_key}/selected_e_t_mean": self._masked_mean_or_zero(prediction_error, selected_mask),
+            })
+
+        return metrics
+
     # <<< NEW METHOD: _train_step >>>
     def _train_step(self, batch: DataProto, adv_estimator, timing_raw: Dict, prefix: str = "play", loss_weight: float = 1.0):
         """
@@ -1247,6 +1520,8 @@ class RayPPOTrainer:
                 gigpo_enable_similarity=self.config.algorithm.gigpo.enable_similarity,
                 gigpo_similarity_thresh=self.config.algorithm.gigpo.similarity_thresh,
             )
+
+            metrics.update(self._compute_pemi_stats(batch=batch, prefix=prefix, timing_raw=timing_raw))
 
             # Apply loss weight (scales the policy gradient loss)
             if loss_weight != 1.0:

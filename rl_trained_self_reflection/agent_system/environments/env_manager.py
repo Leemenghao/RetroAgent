@@ -892,6 +892,52 @@ class SokobanEnvironmentManager(EnvironmentManagerBase):
         self.last_trajectories = []        
         super().__init__(envs, projection_f, config)
 
+    def get_memory_snapshot(self) -> Dict[str, Any]:
+        """Return a serializable snapshot of the current reflection memory."""
+        memory_data = []
+        if hasattr(self, "reflection_memory") and hasattr(self.reflection_memory, "data"):
+            memory_data = copy.deepcopy(self.reflection_memory.data)
+        return {
+            "entries": memory_data,
+            "num_entries": len(memory_data),
+            "filepath": getattr(getattr(self, "reflection_memory", None), "filepath", None),
+            "retrieve_type": getattr(getattr(self, "reflection_memory", None), "retrieve_type", None),
+            "top_k": self.top_k,
+            "retrieve_mode": self.retrieve_mode,
+            "enable_memory": self.enable_memory,
+            "progress_ratio": self.current_progress_ratio,
+        }
+
+    def get_retrieval_stats_snapshot(self) -> Dict[str, Any]:
+        """Return lightweight retrieval stats for the most recent rollout batch."""
+        groups = list(getattr(self, "current_retrieval_types", []))
+        retrieved = list(getattr(self, "retrieved_raw_reflections", []))
+        type_lists = list(getattr(self, "batch_retrieved_types", []))
+
+        group_counts = defaultdict(int)
+        type_counts = defaultdict(int)
+        retrieved_counts = []
+        for group in groups:
+            group_counts[str(group)] += 1
+        for items in retrieved:
+            retrieved_counts.append(len(items))
+        for types in type_lists:
+            if not types:
+                type_counts["none"] += 1
+            else:
+                for item_type in types:
+                    type_counts[str(item_type)] += 1
+
+        return {
+            "group_counts": dict(group_counts),
+            "reflection_type_counts": dict(type_counts),
+            "retrieved_count_mean": float(np.mean(retrieved_counts)) if retrieved_counts else 0.0,
+            "retrieved_count_max": int(np.max(retrieved_counts)) if retrieved_counts else 0,
+            "retrieved_count_min": int(np.min(retrieved_counts)) if retrieved_counts else 0,
+            "num_memory_entries": len(getattr(getattr(self, "reflection_memory", None), "data", [])),
+            "progress_ratio": self.current_progress_ratio,
+        }
+
     def update_training_progress(self, current_step: int, total_steps: int):
         """Updates the environment with the current training progress."""
         if total_steps > 0:
@@ -1007,6 +1053,7 @@ class SokobanEnvironmentManager(EnvironmentManagerBase):
         else:
             observations = {
                 'text': self.build_text_obs(infos, obs, init=True),
+                'no_memory_text': self.build_text_obs(infos, obs, init=True, force_no_memory=True),
                 'image': None,
                 'anchor': obs
             }
@@ -1043,6 +1090,7 @@ class SokobanEnvironmentManager(EnvironmentManagerBase):
             self.pre_text_obs = next_obs
             next_observations = {
                 'text': self.build_text_obs(infos, next_obs),  
+                'no_memory_text': self.build_text_obs(infos, next_obs, force_no_memory=True),
                 'image': None, 
                 'anchor': next_obs 
             }
@@ -1294,7 +1342,7 @@ class SokobanEnvironmentManager(EnvironmentManagerBase):
         # Convert to numpy for compatibility
         return None, to_numpy(reflect_rewards), to_numpy(final_intrinsic_rewards), None, copy.deepcopy(infos), to_numpy(current_scores)
 
-    def build_text_obs(self, infos, text_obs: List[str]=None, init: bool = False) -> List[str]:
+    def build_text_obs(self, infos, text_obs: List[str]=None, init: bool = False, force_no_memory: bool = False) -> List[str]:
         postprocess_text_obs = []
 
         if not init and self.config.env.history_length > 0:
@@ -1305,7 +1353,9 @@ class SokobanEnvironmentManager(EnvironmentManagerBase):
             
         for i in range(len(infos)):
             # Inject reflections into the prompt
-            reflections_str = self.current_reflections[i] if hasattr(self, 'current_reflections') else ""
+            reflections_str = ""
+            if not force_no_memory:
+                reflections_str = self.current_reflections[i] if hasattr(self, 'current_reflections') else ""
             
             if init or self.config.env.history_length <= 0:
                 if self.is_multi_modal:
